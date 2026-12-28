@@ -21,6 +21,7 @@ from auth import require_login, sign_out  # noqa: E402
 from discover import build_cases, directly_follows_graph, build_graph, compute_variants, compute_kpis  # noqa: E402
 import extract_from_db  # noqa: E402
 import cloud_store  # noqa: E402
+import ai_insights  # noqa: E402
 
 st.set_page_config(page_title="Process Miner", layout="wide")
 
@@ -130,6 +131,20 @@ def render_mining_results(results: dict):
         st.write(f"**{kpis['top_variant_pct']}%** of cases ({kpis['top_variant_case_count']} of {kpis['case_count']}) follow:")
         st.code(kpis["top_variant"].replace(" -> ", "\n-> "))
 
+    st.subheader("🤖 AI insights")
+    if st.button("Generate AI insights"):
+        with st.spinner("Asking Claude to look over these results..."):
+            text, error = ai_insights.generate_insights(kpis, variants_df)
+        if error:
+            st.error(error)
+        else:
+            st.session_state["ai_insights_text"] = text
+    if "ai_insights_text" in st.session_state:
+        st.markdown(st.session_state["ai_insights_text"])
+    else:
+        st.caption("Click the button above for a short, plain-English read on "
+                    "what these numbers suggest -- powered by Claude.")
+
 
 st.sidebar.header("1. Choose a data source")
 source = st.sidebar.radio(
@@ -142,6 +157,7 @@ source = st.sidebar.radio(
 # map computed from a different file.
 if st.session_state.get("mining_source") != source:
     st.session_state.pop("mining_results", None)
+    st.session_state.pop("ai_insights_text", None)
     st.session_state["mining_source"] = source
 
 if source == "My saved data (cloud)":
@@ -153,9 +169,11 @@ if source == "My saved data (cloud)":
         if len(mapped):
             with st.spinner("Running process mining..."):
                 st.session_state["mining_results"] = compute_mining_results(mapped)
+            st.session_state.pop("ai_insights_text", None)
             st.session_state["cloud_row_count"] = len(mapped)
         else:
             st.session_state.pop("mining_results", None)
+            st.session_state.pop("ai_insights_text", None)
             st.sidebar.warning("You haven't saved any data yet.")
 
     if "mining_results" in st.session_state:
@@ -269,6 +287,7 @@ else:
             with st.spinner("Crunching the event log..."):
                 mapped = st.session_state.pop("pending_mapped_log")
                 st.session_state["mining_results"] = compute_mining_results(mapped)
+            st.session_state.pop("ai_insights_text", None)
             st.session_state["mining_running"] = False
             st.rerun()
 
