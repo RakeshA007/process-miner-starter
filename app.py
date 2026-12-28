@@ -3,8 +3,8 @@ app.py
 
 Phase 2 of the build route: the same mining logic from src/discover.py,
 now wrapped so a real person can use it through a browser instead of a
-terminal. This is the file that turns "code I run" into "a tool someone
-else can click through."
+terminal. Phase 4 adds real user accounts on top (src/auth.py) -- nobody
+reaches the mining tool below without logging in first.
 
 Run:  streamlit run app.py
 Then open the URL it prints (usually http://localhost:8501).
@@ -17,10 +17,22 @@ import pandas as pd
 import streamlit as st
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
+from auth import require_login, sign_out  # noqa: E402
 from discover import build_cases, directly_follows_graph, build_graph, compute_variants, compute_kpis  # noqa: E402
 import extract_from_db  # noqa: E402
 
 st.set_page_config(page_title="Process Miner", layout="wide")
+
+# Phase 4: nothing below this line runs until someone is logged in.
+# require_login() renders its own login/sign-up screen and calls
+# st.stop() if nobody's authenticated yet.
+current_user = require_login()
+
+st.sidebar.success(f"Logged in as {current_user['email']}")
+if st.sidebar.button("Log out"):
+    sign_out()
+    st.rerun()
+
 st.title("Process Miner")
 st.caption("Phase 2 — the Phase 1 mining logic, wrapped for a real user instead of a terminal.")
 

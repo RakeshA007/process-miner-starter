@@ -8,3 +8,4 @@ streamlit>=1.60
 # psycopg2-binary>=2.9      # PostgreSQL
 # pyodbc>=5.0                # SQL Server (also requires the ODBC Driver for SQL Server, installed separately)
 # pymysql>=1.1                # MySQL / MariaDB
+supabase>=2.0
