@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 from auth import require_login, sign_out  # noqa: E402
 from discover import build_cases, directly_follows_graph, build_graph, compute_variants, compute_kpis  # noqa: E402
 import extract_from_db  # noqa: E402
+import cloud_store  # noqa: E402
 
 st.set_page_config(page_title="Process Miner", layout="wide")
 
@@ -133,7 +134,8 @@ def render_mining_results(results: dict):
 st.sidebar.header("1. Choose a data source")
 source = st.sidebar.radio(
     "Data source",
-    ["Upload a CSV", "Use the Phase 1 sample data", "Sync from the demo source database"],
+    ["Upload a CSV", "Use the Phase 1 sample data", "My saved data (cloud)",
+     "Sync from the demo source database"],
 )
 
 # Switching data source starts fresh, so you're never looking at a stale
@@ -142,7 +144,31 @@ if st.session_state.get("mining_source") != source:
     st.session_state.pop("mining_results", None)
     st.session_state["mining_source"] = source
 
-if source == "Sync from the demo source database":
+if source == "My saved data (cloud)":
+    st.sidebar.caption("This is event-log data you've saved to your account before -- "
+                        "private to you, stored in the cloud so it's there on any device.")
+    if st.sidebar.button("Load my saved data", type="primary"):
+        with st.spinner("Loading your saved data..."):
+            mapped = cloud_store.load_event_log(current_user)
+        if len(mapped):
+            with st.spinner("Running process mining..."):
+                st.session_state["mining_results"] = compute_mining_results(mapped)
+            st.session_state["cloud_row_count"] = len(mapped)
+        else:
+            st.session_state.pop("mining_results", None)
+            st.sidebar.warning("You haven't saved any data yet.")
+
+    if "mining_results" in st.session_state:
+        if st.session_state.get("cloud_row_count"):
+            st.info(f"Showing {st.session_state['cloud_row_count']} events you've saved to your account.")
+        render_mining_results(st.session_state["mining_results"])
+    else:
+        st.info("Click 'Load my saved data' in the sidebar to get started. If you "
+                "haven't saved anything yet, choose 'Upload a CSV' or 'Use the "
+                "Phase 1 sample data' above, map your columns, then click "
+                "'Save this data to my account'.")
+
+elif source == "Sync from the demo source database":
     st.sidebar.caption("This runs the real incremental connector (src/extract_from_db.py) "
                         "and reads whatever's already in data/eventlog.db.")
     if st.sidebar.button("Run sync now"):
@@ -209,7 +235,14 @@ else:
             "Run process mining", type="primary",
             disabled=st.session_state.get("mining_running", False),
         )
-        if run_clicked:
+        save_clicked = st.sidebar.button(
+            "☁️ Save this data to my account",
+            help="Stores this event log in your account (private to you) so "
+                 "it's there next time you log in, from any device -- pick "
+                 "'My saved data (cloud)' above to load it back.",
+            disabled=st.session_state.get("mining_running", False),
+        )
+        if run_clicked or save_clicked:
             try:
                 mapped = pd.DataFrame({
                     "case_id": df[case_col].astype(str),
@@ -220,9 +253,14 @@ else:
             except Exception as e:
                 st.sidebar.error(f"Couldn't map those columns: {e}")
             else:
-                st.session_state["pending_mapped_log"] = mapped
-                st.session_state["mining_running"] = True
-                st.rerun()
+                if save_clicked:
+                    with st.spinner("Saving to your account..."):
+                        saved_count = cloud_store.save_event_log(current_user, mapped)
+                    st.sidebar.success(f"Saved {saved_count} events to your account.")
+                if run_clicked:
+                    st.session_state["pending_mapped_log"] = mapped
+                    st.session_state["mining_running"] = True
+                    st.rerun()
 
         if st.session_state.get("mining_running"):
             st.info("⏳ Running process mining — this can take a little while on large "

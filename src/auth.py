@@ -20,13 +20,24 @@ import streamlit as st
 from supabase import create_client, Client
 
 
-@st.cache_resource
 def get_supabase_client() -> Client:
-    """One Supabase client per app session, reused across reruns --
-    creating a new one on every Streamlit rerun would be wasteful."""
-    url = st.secrets["SUPABASE_URL"]
-    key = st.secrets["SUPABASE_KEY"]
-    return create_client(url, key)
+    """One Supabase client per BROWSER SESSION, reused across reruns.
+
+    This deliberately does NOT use @st.cache_resource. That decorator
+    caches one shared object for the entire running app -- every visitor,
+    forever -- which would mean every logged-in user's session (and the
+    data queries that ride on it) share a single Supabase client. The
+    moment two people are logged in at once, one user's authenticated
+    session could leak into another user's requests. st.session_state is
+    private per browser session, so storing the client there instead
+    keeps each logged-in user's session fully separate from every other
+    user's, which is exactly what the Row Level Security on the data
+    tables is counting on."""
+    if "_supabase_client" not in st.session_state:
+        url = st.secrets["SUPABASE_URL"]
+        key = st.secrets["SUPABASE_KEY"]
+        st.session_state["_supabase_client"] = create_client(url, key)
+    return st.session_state["_supabase_client"]
 
 
 def get_current_user():
@@ -55,6 +66,11 @@ def _sign_in(email: str, password: str):
         return str(e)
     st.session_state["auth_user"] = {"id": result.user.id, "email": result.user.email}
     st.session_state["auth_access_token"] = result.session.access_token
+    # Belt-and-suspenders: explicitly attach this user's token to the data
+    # API client too, so every table query this session makes afterwards
+    # is authenticated as them (and therefore subject to their Row Level
+    # Security policies), not an anonymous/public request.
+    supabase.postgrest.auth(result.session.access_token)
     return None
 
 
@@ -66,6 +82,10 @@ def sign_out():
         pass  # session is being cleared locally regardless
     st.session_state.pop("auth_user", None)
     st.session_state.pop("auth_access_token", None)
+    # Throw away the client itself too, not just the login state on it --
+    # the next person to use this browser session (or this same person
+    # logging back in) starts from a completely clean slate.
+    st.session_state.pop("_supabase_client", None)
 
 
 def require_login():
