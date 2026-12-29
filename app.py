@@ -11,8 +11,10 @@ Then open the URL it prints (usually http://localhost:8501).
 """
 
 import os
+import re
 import sys
 
+import duckdb
 import pandas as pd
 import streamlit as st
 
@@ -73,6 +75,196 @@ def compute_mining_results(mapped_log: pd.DataFrame) -> dict:
         "kpis": compute_kpis(mapped_log, cases),
         "variants_df": compute_variants(cases),
     }
+
+
+def read_csv_robust(uploaded_file) -> pd.DataFrame:
+    """Reads an uploaded CSV, coping with two things raw system-table
+    exports (like SAP's SE16N "download to local file") very often get
+    wrong compared to a clean, hand-made CSV:
+
+    1. Encoding -- these exports are frequently saved as cp1252/Latin-1
+       (common on European-locale Windows systems) rather than UTF-8,
+       which makes plain pd.read_csv() raise a UnicodeDecodeError.
+    2. Delimiter -- the same exports often use ";" instead of "," (common
+       wherever "," is the decimal separator), which doesn't raise an
+       error but silently produces one giant unusable column instead of
+       many -- so a successful read is also checked for "did this
+       actually split into more than one column" before being accepted.
+    """
+    last_error = None
+    for encoding in ["utf-8", "utf-8-sig", "cp1252", "latin-1"]:
+        for sep in [",", ";", "\t"]:
+            try:
+                uploaded_file.seek(0)
+                df = pd.read_csv(uploaded_file, encoding=encoding, sep=sep)
+            except (UnicodeDecodeError, UnicodeError) as e:
+                last_error = e
+                continue
+            except Exception as e:
+                last_error = e
+                continue
+            if len(df.columns) > 1:
+                if encoding != "utf-8" or sep != ",":
+                    st.sidebar.caption(
+                        f"Note: this file wasn't a plain UTF-8, comma-separated "
+                        f"CSV -- read it as {encoding} with '{sep}' as the "
+                        f"separator instead."
+                    )
+                return df
+    raise last_error if last_error else ValueError("Couldn't parse this file as a CSV.")
+
+
+def check_mapping_quality(mapped: pd.DataFrame) -> list:
+    """Runs the same sanity checks an experienced process mining consultant
+    would eyeball before trusting a data model -- catching a wrong column
+    choice in seconds, instead of only noticing after a full mining run on
+    hundreds of thousands of rows produces a nonsense result. Returns a
+    list of warning strings; empty means nothing looked obviously wrong."""
+    warnings = []
+    n_rows = len(mapped)
+    if n_rows == 0:
+        return ["No rows to check -- is the uploaded file empty?"]
+
+    n_cases = mapped["case_id"].nunique()
+    n_activities = mapped["activity"].nunique()
+    events_per_case = n_rows / n_cases if n_cases else 0
+
+    if n_cases <= 1:
+        warnings.append(
+            "Every row maps to the same single case ID. That's almost "
+            "certainly the wrong column -- a real process needs many "
+            "distinct cases."
+        )
+    elif n_cases == n_rows:
+        warnings.append(
+            "Every row has its own unique case ID, meaning no case has "
+            "more than one event. Check whether the Case ID column is "
+            "really a per-row ID rather than a document/order number "
+            "that repeats across multiple events."
+        )
+    elif events_per_case > 200:
+        warnings.append(
+            f"Each case has {events_per_case:,.0f} events on average -- "
+            f"unusually high. This often means the Case ID column is too "
+            f"broad (e.g. a category like SAP's OBJECTCLAS instead of a "
+            f"specific document number like OBJECTID)."
+        )
+
+    if n_activities > 0 and n_activities > 0.5 * n_rows:
+        warnings.append(
+            "The Activity column has almost as many distinct values as "
+            "there are rows -- it might be an ID or free-text field "
+            "rather than a repeatable process step."
+        )
+
+    n_bad_timestamps = int(mapped["timestamp"].isna().sum())
+    if n_bad_timestamps:
+        warnings.append(
+            f"{n_bad_timestamps:,} row(s) couldn't be parsed as a valid "
+            f"timestamp and will be dropped from the analysis."
+        )
+
+    valid_timestamps = mapped["timestamp"].dropna()
+    if len(valid_timestamps):
+        span_days = (valid_timestamps.max() - valid_timestamps.min()).days
+        if span_days > 365 * 20:
+            warnings.append(
+                f"Timestamps span {span_days:,} days (over 20 years) -- "
+                f"double check the Date/Time columns are mapped correctly."
+            )
+
+    return warnings
+
+
+def render_preview_and_actions(mapped, mapping_error, current_user, key_prefix):
+    """Shared by every data-prep path (column mapping or SQL): shows the
+    sanity-check panel, then the Run/Save buttons, then kicks off mining
+    the same way regardless of how `mapped` was produced. `key_prefix`
+    keeps each path's buttons as distinct Streamlit widgets."""
+    st.subheader("Preview & sanity check")
+    if mapping_error:
+        st.error(f"Couldn't produce an event log: {mapping_error}")
+    elif mapped is None:
+        st.info("Nothing to preview yet.")
+    else:
+        n_cases = mapped["case_id"].nunique()
+        n_rows = len(mapped)
+        col1, col2, col3 = st.columns(3)
+        col1.metric("Distinct cases", f"{n_cases:,}")
+        col2.metric("Distinct activities", f"{mapped['activity'].nunique():,}")
+        col3.metric("Avg events per case", f"{n_rows / n_cases:,.1f}" if n_cases else "—")
+
+        issues = check_mapping_quality(mapped)
+        if issues:
+            for msg in issues:
+                st.warning(msg)
+        else:
+            st.success("No obvious mapping issues detected.")
+
+        st.caption("First few mapped rows (this is exactly what process mining will see):")
+        st.dataframe(mapped.head(10), use_container_width=True)
+
+    # Two-step "disable, then crunch" so the button visibly greys out the
+    # instant you click it, instead of sitting there looking unresponsive
+    # while a big file is processed. Streamlit reruns the whole script on
+    # every interaction, so this takes two reruns: one to show the
+    # disabled button, one to do the actual work.
+    run_clicked = st.sidebar.button(
+        "Run process mining", type="primary",
+        disabled=st.session_state.get("mining_running", False) or mapped is None,
+        key=f"{key_prefix}_run",
+    )
+    save_clicked = st.sidebar.button(
+        "☁️ Save this data to my account",
+        help="Stores this event log in your account (private to you) so "
+             "it's there next time you log in, from any device -- pick "
+             "'My saved data (cloud)' above to load it back.",
+        disabled=st.session_state.get("mining_running", False) or mapped is None,
+        key=f"{key_prefix}_save",
+    )
+    if mapped is not None and save_clicked:
+        with st.spinner("Saving to your account..."):
+            saved_count = cloud_store.save_event_log(current_user, mapped)
+        st.sidebar.success(f"Saved {saved_count} events to your account.")
+    if mapped is not None and run_clicked:
+        st.session_state["pending_mapped_log"] = mapped
+        st.session_state["mining_running"] = True
+        st.rerun()
+
+
+def combine_date_and_time(date_series: pd.Series, time_series: pd.Series) -> pd.Series:
+    """Combines separate date and time columns into one timestamp column --
+    the shape almost every raw system-table export comes in (e.g. SAP's
+    CDHDR table, which has UDATE and UTIME as two separate columns),
+    rather than a single combined timestamp.
+
+    Detects SAP's raw numeric format (dates as YYYYMMDD, times as HHMMSS,
+    e.g. straight out of CDHDR) and parses those deterministically and
+    fast. Otherwise falls back to pandas' general-purpose parser, which
+    handles ordinary-looking dates/times (e.g. "2023-01-15" / "14:30:00")."""
+
+    def strip_trailing_decimal(series):
+        # Exports opened in Excel sometimes turn "20230105" into the float
+        # 20230105.0, which str()'s to "20230105.0" -- strip that off
+        # before deciding whether this column is "all digits."
+        return series.astype(str).str.strip().str.replace(r"\.0$", "", regex=True)
+
+    date_clean = strip_trailing_decimal(date_series)
+    time_clean = strip_trailing_decimal(time_series)
+
+    looks_like_raw_sap = (
+        date_clean.str.fullmatch(r"\d{1,8}").all()
+        and time_clean.str.fullmatch(r"\d{1,6}").all()
+    )
+    if looks_like_raw_sap:
+        # Zero-pad in case a leading zero (e.g. a time like "90500" for
+        # 09:05:00) got silently dropped somewhere along the way.
+        return pd.to_datetime(
+            date_clean.str.zfill(8) + time_clean.str.zfill(6),
+            format="%Y%m%d%H%M%S", errors="coerce",
+        )
+
+    return pd.to_datetime(date_clean + " " + time_clean, errors="coerce")
 
 
 def render_mining_results(results: dict):
@@ -149,8 +341,8 @@ def render_mining_results(results: dict):
 st.sidebar.header("1. Choose a data source")
 source = st.sidebar.radio(
     "Data source",
-    ["Upload a CSV", "Use the Phase 1 sample data", "My saved data (cloud)",
-     "Sync from the demo source database"],
+    ["Upload a CSV", "Write SQL to transform data", "Use the Phase 1 sample data",
+     "My saved data (cloud)", "Sync from the demo source database"],
 )
 
 # Switching data source starts fresh, so you're never looking at a stale
@@ -186,6 +378,147 @@ if source == "My saved data (cloud)":
                 "Phase 1 sample data' above, map your columns, then click "
                 "'Save this data to my account'.")
 
+elif source == "Write SQL to transform data":
+    st.sidebar.header("1. Upload your source table(s)")
+    uploaded_files = st.sidebar.file_uploader(
+        "Upload one or more CSVs -- each becomes a table you can query by name",
+        type="csv", accept_multiple_files=True,
+    )
+
+    tables = {}
+    if uploaded_files:
+        for f in uploaded_files:
+            table_name = re.sub(r"\W+", "_", os.path.splitext(f.name)[0]).strip("_").lower() or "t"
+            try:
+                tdf = read_csv_robust(f)
+                # Raw table exports (SAP's especially) very often have
+                # trailing/leading spaces baked into the column headers
+                # themselves -- invisible in a preview, but it turns
+                # "OBJECTCLAS" into the unusable "OBJECTCLAS " and breaks
+                # any query that references it by its visible name.
+                tdf.columns = [str(c).strip() for c in tdf.columns]
+                tables[table_name] = tdf
+            except Exception as e:
+                st.sidebar.error(f"Couldn't read {f.name}: {e}")
+
+    if tables:
+        st.sidebar.success(
+            "Tables available: " + ", ".join(f"`{name}` ({len(tdf):,} rows)" for name, tdf in tables.items())
+        )
+        with st.expander("Preview uploaded tables"):
+            for name, tdf in tables.items():
+                st.caption(f"**{name}** — columns: {', '.join(tdf.columns)}")
+                st.dataframe(tdf.head(5), use_container_width=True)
+
+    st.subheader("2. Write a SQL query")
+    st.caption(
+        "This runs on DuckDB, an in-memory SQL engine (full SQL: JOIN, UNION, "
+        "WHERE, CASE, window functions...). Your query's result must have "
+        "columns named **case_id**, **activity**, **timestamp** (**resource** "
+        "is optional) -- query any uploaded table(s) above by the names shown. "
+        "Example for a CDHDR-shaped table named `cdhdr`:"
+    )
+    st.code(
+        "SELECT\n"
+        "    OBJECTID AS case_id,\n"
+        "    TCODE AS activity,\n"
+        "    strptime(UDATE::VARCHAR || lpad(UTIME::VARCHAR, 6, '0'), '%Y%m%d%H%M%S') AS timestamp,\n"
+        "    USERNAME AS resource\n"
+        "FROM cdhdr\n"
+        "WHERE TRIM(OBJECTCLAS) = 'EINKBELEG'  -- keep this to one process at a time",
+        language="sql",
+    )
+    st.caption(
+        "Tip: SAP's CHAR-type export fields (like OBJECTCLAS) are often "
+        "space-padded, so plain `= 'VALUE'` filters can silently match zero "
+        "rows -- wrap the column in TRIM(...) as shown above. Not sure what "
+        "values are actually in a column? Run "
+        "`SELECT DISTINCT col, COUNT(*) FROM table_name GROUP BY 1 ORDER BY 2 DESC` "
+        "first to see them."
+    )
+
+    default_sql = f"SELECT *\nFROM {next(iter(tables))}\nLIMIT 100" if tables else ""
+    sql_text = st.text_area(
+        "SQL query", value=st.session_state.get("sql_query_text", default_sql),
+        height=220, key="sql_query_text",
+    )
+
+    col_run, col_explore = st.columns([1, 1])
+    with col_run:
+        run_clicked = st.button("Run query", type="primary", disabled=not tables)
+    with col_explore:
+        explore_clicked = st.button(
+            "Explore (preview only)", disabled=not tables,
+            help="Run any SQL and just see the result table -- no case_id/activity/"
+                 "timestamp columns required. Use this to poke around and check "
+                 "values (e.g. SELECT DISTINCT ...) before writing your real mapping query.",
+        )
+
+    mapped = None
+    mapping_error = None
+    if run_clicked:
+        con = duckdb.connect(":memory:")
+        for name, tdf in tables.items():
+            con.register(name, tdf)
+        try:
+            result = con.execute(sql_text).df()
+        except Exception as e:
+            mapping_error = f"SQL error: {e}"
+        else:
+            required = {"case_id", "activity", "timestamp"}
+            missing = required - set(result.columns)
+            if missing:
+                mapping_error = (
+                    f"Your query's result is missing required column(s): "
+                    f"{', '.join(sorted(missing))}. It must produce columns "
+                    f"named case_id, activity, and timestamp (resource is optional)."
+                )
+            else:
+                if "resource" not in result.columns:
+                    result["resource"] = ""
+                result["case_id"] = result["case_id"].astype(str)
+                result["activity"] = result["activity"].astype(str)
+                if not pd.api.types.is_datetime64_any_dtype(result["timestamp"]):
+                    result["timestamp"] = pd.to_datetime(result["timestamp"], errors="coerce")
+                mapped = result[["case_id", "activity", "timestamp", "resource"]]
+        st.session_state["sql_mapped_result"] = mapped
+        st.session_state["sql_mapping_error"] = mapping_error
+        # A fresh mapping run makes any earlier preview-only result stale.
+        st.session_state["sql_explore_result"] = None
+        st.session_state["sql_explore_error"] = None
+    elif explore_clicked:
+        con = duckdb.connect(":memory:")
+        for name, tdf in tables.items():
+            con.register(name, tdf)
+        try:
+            preview_result = con.execute(sql_text).df()
+        except Exception as e:
+            st.session_state["sql_explore_result"] = None
+            st.session_state["sql_explore_error"] = f"SQL error: {e}"
+        else:
+            st.session_state["sql_explore_result"] = preview_result
+            st.session_state["sql_explore_error"] = None
+        # Preview-only runs don't touch the real mapping -- leave it as-is.
+        mapped = st.session_state.get("sql_mapped_result")
+        mapping_error = st.session_state.get("sql_mapping_error")
+    else:
+        mapped = st.session_state.get("sql_mapped_result")
+        mapping_error = st.session_state.get("sql_mapping_error")
+
+    explore_error = st.session_state.get("sql_explore_error")
+    explore_result = st.session_state.get("sql_explore_result")
+    if explore_error:
+        st.error(f"Couldn't run query: {explore_error}")
+    elif explore_result is not None:
+        st.caption(
+            f"Preview only -- {len(explore_result):,} row(s), not used for process "
+            f"mining. Use what you learn here to adjust your mapping query above, "
+            f"then click **Run query**."
+        )
+        st.dataframe(explore_result.head(200), use_container_width=True)
+
+    render_preview_and_actions(mapped, mapping_error, current_user, key_prefix="sql")
+
 elif source == "Sync from the demo source database":
     st.sidebar.caption("This runs the real incremental connector (src/extract_from_db.py) "
                         "and reads whatever's already in data/eventlog.db.")
@@ -219,7 +552,10 @@ else:
     if source == "Upload a CSV":
         uploaded = st.sidebar.file_uploader("Upload an event log CSV", type="csv")
         if uploaded is not None:
-            df = pd.read_csv(uploaded)
+            try:
+                df = read_csv_robust(uploaded)
+            except Exception as e:
+                st.sidebar.error(f"Couldn't read this file as a CSV: {e}")
     else:
         sample_path = os.path.join("data", "sample_orders.csv")
         if os.path.exists(sample_path):
@@ -239,59 +575,69 @@ else:
         cols = list(df.columns)
         case_col = st.sidebar.selectbox("Case ID column", cols, index=0)
         activity_col = st.sidebar.selectbox("Activity column", cols, index=min(1, len(cols) - 1))
-        timestamp_col = st.sidebar.selectbox("Timestamp column", cols, index=min(2, len(cols) - 1))
+
+        split_datetime = st.sidebar.checkbox(
+            "Date and time are in separate columns",
+            help="Turn this on for raw system-table exports like SAP's CDHDR "
+                 "table, where the date (e.g. UDATE) and time (e.g. UTIME) "
+                 "are two separate columns instead of one combined "
+                 "timestamp column.",
+        )
+        if split_datetime:
+            date_col = st.sidebar.selectbox("Date column", cols, index=min(2, len(cols) - 1))
+            time_col = st.sidebar.selectbox("Time column", cols, index=min(3, len(cols) - 1))
+            st.sidebar.caption("Tip: mapping a SAP CDHDR export? Case ID = OBJECTID, "
+                                "Activity = TCODE (or OBJECTCLAS), Date = UDATE, "
+                                "Time = UTIME, Resource = USERNAME.")
+            timestamp_col = None
+        else:
+            timestamp_col = st.sidebar.selectbox("Timestamp column", cols, index=min(2, len(cols) - 1))
+            date_col = time_col = None
+
         resource_options = ["(none)"] + cols
         resource_col = st.sidebar.selectbox("Resource column (optional)", resource_options,
                                              index=min(4, len(resource_options) - 1))
 
-        # Two-step "disable, then crunch" so the button visibly greys out
-        # the instant you click it, instead of sitting there looking
-        # unresponsive while a big file is processed. Streamlit reruns the
-        # whole script on every interaction, so this takes two reruns: one
-        # to show the disabled button, one to do the actual work.
-        run_clicked = st.sidebar.button(
-            "Run process mining", type="primary",
-            disabled=st.session_state.get("mining_running", False),
-        )
-        save_clicked = st.sidebar.button(
-            "☁️ Save this data to my account",
-            help="Stores this event log in your account (private to you) so "
-                 "it's there next time you log in, from any device -- pick "
-                 "'My saved data (cloud)' above to load it back.",
-            disabled=st.session_state.get("mining_running", False),
-        )
-        if run_clicked or save_clicked:
-            try:
-                mapped = pd.DataFrame({
-                    "case_id": df[case_col].astype(str),
-                    "activity": df[activity_col].astype(str),
-                    "timestamp": pd.to_datetime(df[timestamp_col]),
-                    "resource": df[resource_col] if resource_col != "(none)" else "",
-                })
-            except Exception as e:
-                st.sidebar.error(f"Couldn't map those columns: {e}")
+        # Build the mapping as soon as columns are chosen -- not gated
+        # behind a button click -- so a wrong choice shows up immediately
+        # as a warning below, rather than only after waiting on a full
+        # mining run over potentially hundreds of thousands of rows.
+        mapped = None
+        mapping_error = None
+        try:
+            if split_datetime:
+                timestamp_series = combine_date_and_time(df[date_col], df[time_col])
             else:
-                if save_clicked:
-                    with st.spinner("Saving to your account..."):
-                        saved_count = cloud_store.save_event_log(current_user, mapped)
-                    st.sidebar.success(f"Saved {saved_count} events to your account.")
-                if run_clicked:
-                    st.session_state["pending_mapped_log"] = mapped
-                    st.session_state["mining_running"] = True
-                    st.rerun()
+                timestamp_series = pd.to_datetime(df[timestamp_col], errors="coerce")
+            mapped = pd.DataFrame({
+                "case_id": df[case_col].astype(str),
+                "activity": df[activity_col].astype(str),
+                "timestamp": timestamp_series,
+                "resource": df[resource_col] if resource_col != "(none)" else "",
+            })
+        except Exception as e:
+            mapping_error = str(e)
 
-        if st.session_state.get("mining_running"):
-            st.info("⏳ Running process mining — this can take a little while on large "
-                    "files. The button in the sidebar is greyed out until this finishes, "
-                    "so a single click is enough.")
-            with st.spinner("Crunching the event log..."):
-                mapped = st.session_state.pop("pending_mapped_log")
-                st.session_state["mining_results"] = compute_mining_results(mapped)
-            st.session_state.pop("ai_insights_text", None)
-            st.session_state["mining_running"] = False
-            st.rerun()
-
-        if "mining_results" in st.session_state:
-            render_mining_results(st.session_state["mining_results"])
+        render_preview_and_actions(mapped, mapping_error, current_user, key_prefix="colmap")
     else:
         st.info("Choose a data source in the sidebar to get started.")
+
+# Shared by every data-prep path that uses the two-step "disable, then
+# crunch" button pattern (render_preview_and_actions sets these same two
+# session-state keys regardless of whether the mapping came from column
+# selectboxes or a SQL query) -- this has to live outside the if/elif/else
+# above so it runs no matter which data source is currently selected.
+if st.session_state.get("mining_running"):
+    st.info("⏳ Running process mining — this can take a little while on large "
+            "files. The button in the sidebar is greyed out until this finishes, "
+            "so a single click is enough.")
+    with st.spinner("Crunching the event log..."):
+        pending = st.session_state.pop("pending_mapped_log")
+        st.session_state["mining_results"] = compute_mining_results(pending)
+    st.session_state.pop("ai_insights_text", None)
+    st.session_state["mining_running"] = False
+    st.rerun()
+
+if source in ("Upload a CSV", "Use the Phase 1 sample data", "Write SQL to transform data") \
+        and "mining_results" in st.session_state:
+    render_mining_results(st.session_state["mining_results"])
